@@ -10,8 +10,10 @@ An **ExileCore2**. plugin that simplifies flask usage automatically and auto-dis
 *   **Auto-Flask**: Automatically use Life and Mana flasks based on health/mana percentage.
 *   **Panic Mode**: Secondary lower thresholds that bypass cooldowns for emergencies.
 *   **Auto-Disconnect**: Instantly sever the TCP connection if health gets critically low.
-*   **Visual Overlays**: Shows flask charges and a "flash" effect when triggered.
 *   **Smart Safety**: Built-in checks for Town, Hideout, Grace Period, and Invulnerability.
+*   **Visual Overlays**: Shows flask charges and a "flash" effect when triggered.
+
+<img width="107" height="125" alt="image" src="https://github.com/user-attachments/assets/53e0c167-8458-46f8-97f3-29aff5176449" />
 
 ---
 
@@ -29,3 +31,5 @@ An **ExileCore2**. plugin that simplifies flask usage automatically and auto-dis
 *   **Flask Keys**: **IMPORTANT** - You must set your flask hotkeys in the settings (default is 'None').
 *   **Thresholds**: Set the % at which you want flasks to trigger.
 *   **Debug Info**: Enable this to see real-time vital percentages and any "Blockers" preventing the plugin from acting.
+
+<img width="489" height="95" alt="image" src="https://github.com/user-attachments/assets/7acd4759-6848-444c-bce6-d8785df0f0a1" />
