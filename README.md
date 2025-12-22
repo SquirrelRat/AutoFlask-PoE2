@@ -1,7 +1,7 @@
 # AutoFlask-PoE2
 An **ExileCore2**. plugin that simplifies flask usage automatically and auto-disconnect
 
-<img width="877" height="669" alt="image" src="https://github.com/user-attachments/assets/77bf857b-59e7-4b79-aab7-8780bd955e52" />
+<img width="941" height="710" alt="image" src="https://github.com/user-attachments/assets/f78d23e5-a530-4c01-91cc-c66147c91435" />
 
 ---
 
