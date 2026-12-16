@@ -3,10 +3,10 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Numerics;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
 using ExileCore2;
+using ExileCore2.PoEMemory;
 using ExileCore2.PoEMemory.Components;
 using ExileCore2.PoEMemory.MemoryObjects;
 using ExileCore2.Shared.Enums;
@@ -18,13 +18,23 @@ using Color = System.Drawing.Color;
 
 namespace AutoFlask;
 
-public class AutoFlask : BaseSettingsPlugin<AutoFlaskSettings>
+public partial class AutoFlask : BaseSettingsPlugin<AutoFlaskSettings>
 {
     private readonly Stopwatch _lifeStopwatch = new Stopwatch();
     private readonly Stopwatch _manaStopwatch = new Stopwatch();
-    private readonly Stopwatch _logoutStopwatch = new Stopwatch();
     private readonly Stopwatch _tickThrottle = new Stopwatch();
+    private readonly Stopwatch _areaEntered = new Stopwatch();
+    private readonly Stopwatch _chargeDrawThrottle = new Stopwatch();
+    private readonly Stopwatch _debugThrottle = new Stopwatch();
+    private readonly Stopwatch _buffThrottle = new Stopwatch();
     private readonly Random _random = new Random();
+
+    // Emergency logout is suppressed for this long after entering an area (spawn
+    // protection / reconnect settle), and panic re-presses are floored at this interval.
+    private const int LogoutAreaGraceMs = 4000;
+    private const int PanicMinIntervalMs = 400;
+    private const int LogoutRetryMs = 5000;
+    private long _nextLogoutAllowedAtMs;
     
     private int _currentLifeJitter = 0;
     private int _currentManaJitter = 0;
@@ -38,6 +48,28 @@ public class AutoFlask : BaseSettingsPlugin<AutoFlaskSettings>
     private ServerInventory _cachedFlaskInventory;
     private HashSet<string> _activeBuffs = new HashSet<string>();
 
+    // Flask component type (1=life, 2=mana, 3=hybrid, 4=custom buff) read once per flask
+    // address from raw memory, then cached. CustomName only set for type 4.
+    private sealed class FlaskInfo
+    {
+        public int Type;
+        public string CustomName;
+    }
+    private readonly Dictionary<long, FlaskInfo> _flaskInfoCache = new Dictionary<long, FlaskInfo>();
+
+    // Per-slot charge overlay cache: component + rendered text, rebuilt only on change.
+    private readonly Charges[] _cachedCharges = new Charges[2];
+    private readonly long[] _cachedChargesItemAddress = new long[2];
+    private readonly string[] _chargeText = new string[2];
+    private readonly int[] _chargeTextNum = { -1, -1 };
+    private readonly int[] _chargeTextMax = { -1, -1 };
+    private readonly Vector2[] _chargeTextSize = new Vector2[2];
+    // Displayed charge values refreshed at 10 Hz, drawn from cache every frame.
+    private readonly int[] _displayChargeNum = { -1, -1 };
+    private readonly int[] _displayChargeMax = { -1, -1 };
+    private string _debugTextCache;
+    private Element _flaskPanel;
+
     private static readonly string[] LifeBuffs = { "flask_effect_life" };
     private static readonly string[] ManaBuffs = { "flask_effect_mana" };
     private static readonly string[] HybridBuffs = { "flask_effect_life", "flask_effect_mana" };
@@ -47,14 +79,20 @@ public class AutoFlask : BaseSettingsPlugin<AutoFlaskSettings>
         Name = "AutoFlask";
         _lifeStopwatch.Start();
         _manaStopwatch.Start();
-        _logoutStopwatch.Start();
         _tickThrottle.Start();
-        UpdateJitter();
+        _areaEntered.Start();
+        _chargeDrawThrottle.Start();
+        _debugThrottle.Start();
+        _buffThrottle.Start();
+        UpdateLifeJitter();
+        UpdateManaJitter();
+        // Logout throttle starts expired: _nextLogoutAllowedAtMs defaults to 0, so an
+        // emergency in the first seconds after load is never silently suppressed.
 
-        Settings.LogoutTest.OnPressed = () => 
+        Settings.LogoutTest.OnPressed = () =>
         {
             _lastLogoutReason = "Manual Test Button";
-            PerformEmergencyLogout();
+            PerformEmergencyLogout(force: true);
         };
 
         return true;
@@ -63,6 +101,18 @@ public class AutoFlask : BaseSettingsPlugin<AutoFlaskSettings>
     public override void AreaChange(AreaInstance area)
     {
         _cachedFlaskInventory = null;
+        _flaskInfoCache.Clear();
+        _flashTriggers.Clear();
+        _activeBuffs.Clear();
+        _debugTextCache = null;
+        Array.Clear(_cachedCharges, 0, _cachedCharges.Length);
+        Array.Clear(_cachedChargesItemAddress, 0, _cachedChargesItemAddress.Length);
+        Array.Clear(_chargeText, 0, _chargeText.Length);
+        Array.Fill(_chargeTextNum, -1);
+        Array.Fill(_chargeTextMax, -1);
+        Array.Fill(_displayChargeNum, -1);
+        Array.Fill(_displayChargeMax, -1);
+        _areaEntered.Restart();
     }
 
     public override void Tick()
@@ -84,7 +134,19 @@ public class AutoFlask : BaseSettingsPlugin<AutoFlaskSettings>
         if (life == null) { _currentBlocker = "Life Component Null"; return; }
         if (life.CurHP <= 0 || player.IsDead) { _currentBlocker = "Player Dead"; return; }
 
-        if (Settings.EnableLogout.Value)
+        // Buffs first: grace_period (spawn protection) must suppress the logout below,
+        // otherwise a disconnect/reconnect at low HP re-fires the instant the area refreshes.
+        // Rebuilt at ~20 Hz: BuffsList re-parses from memory each access, and flask buffs
+        // last seconds, so 50 ms of staleness is irrelevant.
+        if (_buffThrottle.ElapsedMilliseconds >= 50)
+        {
+            _buffThrottle.Restart();
+            UpdateBuffCache(player);
+        }
+
+        if (_activeBuffs.Contains("grace_period")) { _currentBlocker = "Grace Period"; return; }
+
+        if (Settings.EnableLogout.Value && _areaEntered.ElapsedMilliseconds >= LogoutAreaGraceMs)
         {
             var logoutHp = GetVitalPercentage(life.Health);
             if (logoutHp <= Settings.LogoutThreshold.Value)
@@ -95,10 +157,8 @@ public class AutoFlask : BaseSettingsPlugin<AutoFlaskSettings>
             }
         }
 
-        UpdateBuffCache(player);
-
-        if (_activeBuffs.Contains("grace_period")) { _currentBlocker = "Grace Period"; return; }
         if (!Settings.SkipInvulnerabilityCheck.Value && life.Invulnerable) { _currentBlocker = "Invulnerable"; return; }
+        if (IsChatting()) { _currentBlocker = "Chat Open"; return; }
 
         _currentBlocker = "None";
 
@@ -118,10 +178,23 @@ public class AutoFlask : BaseSettingsPlugin<AutoFlaskSettings>
         }
     }
 
-    private void PerformEmergencyLogout()
+    private bool IsChatting()
     {
-        if (_logoutStopwatch.ElapsedMilliseconds < 5000) return;
-        _logoutStopwatch.Restart();
+        try
+        {
+            return GameController.IngameState.IngameUi?.ChatTitlePanel?.IsVisible == true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void PerformEmergencyLogout(bool force = false)
+    {
+        var now = Environment.TickCount64;
+        if (!force && now < _nextLogoutAllowedAtMs) return;
+        _nextLogoutAllowedAtMs = now + LogoutRetryMs;
 
         try
         {
@@ -136,27 +209,41 @@ public class AutoFlask : BaseSettingsPlugin<AutoFlaskSettings>
 
     private void HandleLifeFlask(Life life)
     {
+        if (Settings.LifeHotkey.Value.Key == Keys.None) return;
+
         var hp = GetVitalPercentage(life.Health);
         bool isPanic = hp <= Settings.PanicLifeThreshold.Value;
-        
+
         if (!isPanic)
         {
             if (_lifeStopwatch.ElapsedMilliseconds < Settings.LifeFlaskDelay.Value + _currentLifeJitter) return;
             if (hp > Settings.LifeThreshold.Value) return;
-            if (IsAnyLifeFlaskActive(0)) return;
+        }
+        else if (_lifeStopwatch.ElapsedMilliseconds < PanicMinIntervalMs)
+        {
+            // Panic ignores the configured delay/buff, but still floor the re-press rate:
+            // HP stays below panic while healing ticks, and without a floor every 16 ms
+            // tick sends another press until the charges are gone.
+            return;
         }
 
-        if (CanUseFlask(0, Settings.MinLifeCharges.Value))
+        int slot = ResolveSlot(lifeWanted: true);
+        if (!isPanic && IsAnyLifeFlaskActive(slot)) return;
+
+        if (CanUseFlask(slot, Settings.MinLifeCharges.Value) &&
+            InputHelper.SendInputPress(Settings.LifeHotkey.Value))
         {
-            InputHelper.SendInputPress(Settings.LifeHotkey.Value);
             _lifeStopwatch.Restart();
-            UpdateJitter();
-            TriggerFlash(0);
+            UpdateLifeJitter();
+            TriggerFlash(slot);
+            LogUse("Life slot " + slot);
         }
     }
 
     private void HandleManaFlask(Life life)
     {
+        if (Settings.ManaHotkey.Value.Key == Keys.None) return;
+
         var mp = GetVitalPercentage(life.Mana);
         bool isPanic = mp <= Settings.PanicManaThreshold.Value;
 
@@ -164,72 +251,129 @@ public class AutoFlask : BaseSettingsPlugin<AutoFlaskSettings>
         {
             if (_manaStopwatch.ElapsedMilliseconds < Settings.ManaFlaskDelay.Value + _currentManaJitter) return;
             if (mp > Settings.ManaThreshold.Value) return;
-            if (IsAnyManaFlaskActive(1)) return;
+        }
+        else if (_manaStopwatch.ElapsedMilliseconds < PanicMinIntervalMs)
+        {
+            return;
         }
 
-        if (CanUseFlask(1, Settings.MinManaCharges.Value))
+        int slot = ResolveSlot(lifeWanted: false);
+        if (!isPanic && IsAnyManaFlaskActive(slot)) return;
+
+        if (CanUseFlask(slot, Settings.MinManaCharges.Value) &&
+            InputHelper.SendInputPress(Settings.ManaHotkey.Value))
         {
-            InputHelper.SendInputPress(Settings.ManaHotkey.Value);
             _manaStopwatch.Restart();
-            UpdateJitter();
-            TriggerFlash(1);
+            UpdateManaJitter();
+            TriggerFlash(slot);
+            LogUse("Mana slot " + slot);
         }
+    }
+
+    private void LogUse(string what)
+    {
+        _debugLog.Add(DateTime.Now.ToString("HH:mm:ss") + " " + what);
+        while (_debugLog.Count > 20) _debugLog.RemoveAt(0);
     }
 
     private bool IsAnyLifeFlaskActive(int slot)
     {
         if (_activeBuffs.Contains("flask_effect_life")) return true;
-        var inventory = GetFlaskInventory();
-        var flaskItem = inventory?[slot, 0];
-        if (flaskItem?.Item != null && flaskItem.Item.TryGetComponent<Flask>(out var flask))
-        {
-            return GetFlaskBuffNames(flask).Any(b => _activeBuffs.Contains(b));
-        }
-        return false;
+        return IsSlotFlaskBuffActive(slot);
     }
 
     private bool IsAnyManaFlaskActive(int slot)
     {
-        if (_activeBuffs.Contains("flask_effect_mana") || 
-            _activeBuffs.Contains("flask_effect_mana_not_removed_when_full") || 
+        if (_activeBuffs.Contains("flask_effect_mana") ||
+            _activeBuffs.Contains("flask_effect_mana_not_removed_when_full") ||
             _activeBuffs.Contains("flask_instant_mana_recovery_at_end_of_effect")) return true;
-        var inventory = GetFlaskInventory();
-        var flaskItem = inventory?[slot, 0];
-        if (flaskItem?.Item != null && flaskItem.Item.TryGetComponent<Flask>(out var flask))
+        return IsSlotFlaskBuffActive(slot);
+    }
+
+    private bool IsSlotFlaskBuffActive(int slot)
+    {
+        var info = GetFlaskInfo(slot);
+        if (info == null) return false;
+        string[] names;
+        switch (info.Type)
         {
-            return GetFlaskBuffNames(flask).Any(b => _activeBuffs.Contains(b));
+            case 1: names = LifeBuffs; break;
+            case 2: names = ManaBuffs; break;
+            case 3: names = HybridBuffs; break;
+            case 4: return !string.IsNullOrEmpty(info.CustomName) && _activeBuffs.Contains(info.CustomName);
+            default: return false;
         }
+        for (int i = 0; i < names.Length; i++)
+            if (_activeBuffs.Contains(names[i])) return true;
         return false;
     }
 
-    private IEnumerable<string> GetFlaskBuffNames(Flask flask)
+    // Which physical slot holds the wanted flask kind. Falls back to the conventional
+    // 0=life / 1=mana when a flask type is unknown (no flask, unreadable, unrecognised).
+    private int ResolveSlot(bool lifeWanted)
     {
-        var type = flask.M.Read<int>(flask.Address + 0x28, 0x20);
-        if (type == 1) return LifeBuffs;
-        if (type == 2) return ManaBuffs;
-        if (type == 3) return HybridBuffs;
-        if (type == 4)
+        int fallback = lifeWanted ? 0 : 1;
+        int wanted = lifeWanted ? 1 : 2;
+        int hybridSlot = -1;
+        for (int slot = 0; slot < 2; slot++)
         {
-            var name = flask.M.ReadStringU(flask.M.Read<long>(flask.Address + 0x28, 0x18, 0x0));
-            if (!string.IsNullOrEmpty(name)) return new[] { name };
+            var info = GetFlaskInfo(slot);
+            if (info == null) continue;
+            if (info.Type == wanted) return slot;
+            if (info.Type == 3 && hybridSlot < 0) hybridSlot = slot;
         }
-        return Enumerable.Empty<string>();
+        return hybridSlot >= 0 ? hybridSlot : fallback;
+    }
+
+    private FlaskInfo GetFlaskInfo(int slot)
+    {
+        var inventory = GetFlaskInventory();
+        var flaskItem = inventory?[slot, 0];
+        if (flaskItem?.Item == null || !flaskItem.Item.TryGetComponent<Flask>(out var flask)) return null;
+
+        if (_flaskInfoCache.TryGetValue(flask.Address, out var cached)) return cached;
+
+        var info = new FlaskInfo { Type = -1 };
+        try
+        {
+            var type = flask.M.Read<int>(flask.Address + 0x28, 0x20);
+            info.Type = type;
+            if (type == 4)
+            {
+                var name = flask.M.ReadStringU(flask.M.Read<long>(flask.Address + 0x28, 0x18, 0x0));
+                if (!string.IsNullOrEmpty(name)) info.CustomName = name;
+            }
+        }
+        catch
+        {
+            return null;
+        }
+
+        if (_flaskInfoCache.Count > 16) _flaskInfoCache.Clear();
+        _flaskInfoCache[flask.Address] = info;
+        return info;
     }
 
     private double GetVitalPercentage(VitalStruct vital)
     {
         if (Settings.TreatReservationAsMax.Value)
         {
-            if (vital.Unreserved <= 0) return 100;
+            // A fully reserved pool is 0% available, not 100%: reporting 100 would
+            // permanently hide e.g. a fully-reserved mana pool from the mana handler.
+            if (vital.Unreserved <= 0) return vital.Current <= 0 ? 0 : 100;
             return (double)vital.Current / vital.Unreserved * 100;
         }
-        if (vital.Max <= 0) return 100;
+        if (vital.Max <= 0) return vital.Current <= 0 ? 0 : 100;
         return (double)vital.Current / vital.Max * 100;
     }
 
-    private void UpdateJitter()
+    private void UpdateLifeJitter()
     {
         _currentLifeJitter = _random.Next(0, Settings.RandomDelayJitter.Value + 1);
+    }
+
+    private void UpdateManaJitter()
+    {
         _currentManaJitter = _random.Next(0, Settings.RandomDelayJitter.Value + 1);
     }
 
@@ -243,51 +387,74 @@ public class AutoFlask : BaseSettingsPlugin<AutoFlaskSettings>
     {
         if (!Settings.Enable.Value || !GameController.IngameState.InGame) return;
 
-        if (Settings.FlashOnUse.Value && _flashTriggers.Count > 0) DrawFlashes();
-        if (Settings.ShowCharges.Value) DrawAllFlaskCharges();
+        var area = GameController.Area?.CurrentArea;
+        if (Settings.DisableInTown.Value && area != null && area.IsTown) return;
+        if (Settings.DisableInHideout.Value && area != null && area.IsHideout) return;
+
+        var player = GameController.Player;
+        if (player == null || player.IsDead) return;
+
+        // One panel lookup + visibility check per frame, shared by flashes and charges.
+        _flaskPanel = GameController.IngameState.IngameUi?.GameUI?.FlaskPanel;
+        bool panelVisible = _flaskPanel != null && _flaskPanel.IsVisible;
+
+        if (panelVisible && Settings.FlashOnUse.Value && _flashTriggers.Count > 0) DrawFlashes();
+        if (panelVisible && Settings.ShowCharges.Value) DrawAllFlaskCharges();
 
         if (Settings.ShowDebug.Value)
         {
-            var player = GameController.Player;
-            var life = player?.GetComponent<Life>();
+            var life = player.GetComponent<Life>();
             if (life != null)
             {
-                var hp = GetVitalPercentage(life.Health);
-                var mp = GetVitalPercentage(life.Mana);
-                var inv = GetFlaskInventory();
-                
-                string GetSlotStatus(int slot) {
-                    var item = inv?[slot, 0];
-                    if (item?.Item == null) return "Empty";
-                    var charges = item.Item.GetComponent<Charges>();
-                    if (charges == null) return "No Charges";
-                    
-                    bool cd = (slot == 0 ? _lifeStopwatch : _manaStopwatch).ElapsedMilliseconds >= (slot == 0 ? Settings.LifeFlaskDelay.Value + _currentLifeJitter : Settings.ManaFlaskDelay.Value + _currentManaJitter);
-                    bool buff = (slot == 0 ? IsAnyLifeFlaskActive(slot) : IsAnyManaFlaskActive(slot));
-                    bool keySet = (slot == 0 ? Settings.LifeHotkey.Value.Key : Settings.ManaHotkey.Value.Key) != Keys.None;
-                    bool chargesReady = charges.NumCharges >= charges.ChargesPerUse;
-                    
-                    return string.Format("C:{0}/R:{1} | CD:{2} | Buff:{3} | Key:{4} | OK:{5}", charges.NumCharges, charges.ChargesPerUse, cd, buff, keySet, (chargesReady && cd && !buff && keySet));
+                // Rebuild at 10 Hz and reuse: building this string every frame allocates heavily.
+                if (_debugThrottle.ElapsedMilliseconds >= 100)
+                {
+                    _debugThrottle.Restart();
+                    _debugTextCache = BuildDebugText(life);
                 }
-
-                var sb = new StringBuilder();
-                sb.AppendLine("BLOCKER: " + _currentBlocker);
-                sb.AppendLine(string.Format("HP: {0:F1}% | MP: {1:F1}% | Logout: {2}", hp, mp, _lastLogoutReason));
-                sb.AppendLine("Slot 0: " + GetSlotStatus(0));
-                sb.AppendLine("Slot 1: " + GetSlotStatus(1));
-                sb.AppendLine("Buffs: " + string.Join(", ", _activeBuffs.Where(b => b.Contains("flask"))));
-                sb.AppendLine("Input Log:");
-                foreach(var log in _debugLog) sb.AppendLine("  " + log);
-
-                Graphics.DrawTextWithBackground(sb.ToString(), new Vector2(500, 200), Color.Yellow, Color.Black);
+                if (_debugTextCache != null)
+                    Graphics.DrawTextWithBackground(_debugTextCache, new Vector2(500, 200), Color.Yellow, Color.Black);
             }
         }
+    }
+
+    private string BuildDebugText(Life life)
+    {
+        var hp = GetVitalPercentage(life.Health);
+        var mp = GetVitalPercentage(life.Mana);
+        var inv = GetFlaskInventory();
+        int lifeSlot = ResolveSlot(lifeWanted: true);
+        int manaSlot = ResolveSlot(lifeWanted: false);
+
+        string GetSlotStatus(int slot, bool isLife) {
+            var item = inv?[slot, 0];
+            if (item?.Item == null) return "Empty";
+            var charges = item.Item.GetComponent<Charges>();
+            if (charges == null) return "No Charges";
+
+            bool cd = (isLife ? _lifeStopwatch : _manaStopwatch).ElapsedMilliseconds >= (isLife ? Settings.LifeFlaskDelay.Value + _currentLifeJitter : Settings.ManaFlaskDelay.Value + _currentManaJitter);
+            bool buff = isLife ? IsAnyLifeFlaskActive(slot) : IsAnyManaFlaskActive(slot);
+            bool keySet = (isLife ? Settings.LifeHotkey.Value.Key : Settings.ManaHotkey.Value.Key) != Keys.None;
+            bool chargesReady = charges.NumCharges >= charges.ChargesPerUse;
+
+            return string.Format("C:{0}/R:{1} | CD:{2} | Buff:{3} | Key:{4} | OK:{5}", charges.NumCharges, charges.ChargesPerUse, cd, buff, keySet, (chargesReady && cd && !buff && keySet));
+        }
+
+        var sb = new StringBuilder();
+        sb.AppendLine("BLOCKER: " + _currentBlocker);
+        sb.AppendLine(string.Format("HP: {0:F1}% | MP: {1:F1}% | Logout: {2}", hp, mp, _lastLogoutReason));
+        sb.AppendLine("Life (slot " + lifeSlot + "): " + GetSlotStatus(lifeSlot, true));
+        sb.AppendLine("Mana (slot " + manaSlot + "): " + GetSlotStatus(manaSlot, false));
+        sb.AppendLine("Buffs: " + string.Join(", ", _activeBuffs.Where(b => b.Contains("flask"))));
+        sb.AppendLine("Input Log:");
+        foreach(var log in _debugLog) sb.AppendLine("  " + log);
+        return sb.ToString();
     }
 
     private void DrawFlashes()
     {
         var now = DateTime.Now;
-        var duration = Settings.FlashDuration.Value;
+        var duration = Math.Max(1, Settings.FlashDuration.Value);
         _removalBuffer.Clear();
 
         foreach (var trigger in _flashTriggers)
@@ -313,14 +480,46 @@ public class AutoFlask : BaseSettingsPlugin<AutoFlaskSettings>
 
     private void DrawAllFlaskCharges()
     {
-        var inv = GetFlaskInventory();
-        if (inv == null) return;
+        // Refresh the cached numbers at 4 Hz (the inventory fetch behind them is the
+        // expensive part), but draw from cache every frame: throttling the draw itself
+        // makes the overlay blink.
+        if (_chargeDrawThrottle.ElapsedMilliseconds >= 250)
+        {
+            _chargeDrawThrottle.Restart();
+            RefreshChargeCache();
+        }
+
         for (int i = 0; i < 2; i++)
         {
-            var item = inv[i, 0];
-            if (item?.Item == null) continue;
-            var charges = item.Item.GetComponent<Charges>();
-            if (charges != null) DrawTextOnFlask(i, charges.NumCharges, charges.ChargesMax);
+            if (_displayChargeNum[i] >= 0)
+                DrawTextOnFlask(i, _displayChargeNum[i], _displayChargeMax[i]);
+        }
+    }
+
+    private void RefreshChargeCache()
+    {
+        var inv = GetFlaskInventory();
+        for (int i = 0; i < 2; i++)
+        {
+            var item = inv?[i, 0];
+            if (item?.Item == null)
+            {
+                _cachedCharges[i] = null;
+                _cachedChargesItemAddress[i] = 0;
+                _displayChargeNum[i] = -1;
+                _displayChargeMax[i] = -1;
+                continue;
+            }
+            // Cache the component per flask item; only re-look it up when the item changes.
+            var charges = _cachedCharges[i];
+            if (charges == null || _cachedChargesItemAddress[i] != item.Item.Address)
+            {
+                charges = item.Item.GetComponent<Charges>();
+                _cachedCharges[i] = charges;
+                _cachedChargesItemAddress[i] = item.Item.Address;
+            }
+            _displayChargeNum[i] = charges != null ? charges.NumCharges : -1;
+            _displayChargeMax[i] = charges != null ? charges.ChargesMax : -1;
         }
     }
 
@@ -334,22 +533,28 @@ public class AutoFlask : BaseSettingsPlugin<AutoFlaskSettings>
 
     private void DrawRectangleOnFlask(int slot, Color color)
     {
-        var panel = GameController.IngameState.IngameUi?.GameUI?.FlaskPanel;
-        if (panel == null || !panel.IsVisible || slot >= panel.ChildCount) return;
-        var element = panel.Children[slot];
-        if (element != null && element.IsVisible) Graphics.DrawBox(element.GetClientRect(), color);
+        if (_flaskPanel == null || slot >= _flaskPanel.ChildCount) return;
+        var element = _flaskPanel.Children[slot];
+        if (element != null) Graphics.DrawBox(element.GetClientRectCache, color);
     }
 
     private void DrawTextOnFlask(int slot, int current, int max)
     {
-        var panel = GameController.IngameState.IngameUi?.GameUI?.FlaskPanel;
-        if (panel == null || !panel.IsVisible || slot >= panel.ChildCount) return;
-        var element = panel.Children[slot];
-        if (element == null || !element.IsVisible) return;
+        if (_flaskPanel == null || slot >= _flaskPanel.ChildCount) return;
+        var element = _flaskPanel.Children[slot];
+        if (element == null) return;
 
-        var rect = element.GetClientRect();
-        var text = current + "/" + max;
-        var textSize = Graphics.MeasureText(text);
+        var rect = element.GetClientRectCache;
+        // Rebuild the string and re-measure only when the displayed numbers change.
+        if (_chargeTextNum[slot] != current || _chargeTextMax[slot] != max)
+        {
+            _chargeTextNum[slot] = current;
+            _chargeTextMax[slot] = max;
+            _chargeText[slot] = current + "/" + max;
+            _chargeTextSize[slot] = Graphics.MeasureText(_chargeText[slot]);
+        }
+        var text = _chargeText[slot];
+        var textSize = _chargeTextSize[slot];
         var pos = new Vector2(rect.Center.X - textSize.X / 2, rect.Top - textSize.Y);
         
         Graphics.DrawBox(new ExileCore2.Shared.RectangleF(pos.X - 2, pos.Y - 2, textSize.X + 4, textSize.Y + 4), Color.FromArgb(150, 0, 0, 0));
@@ -362,155 +567,7 @@ public class AutoFlask : BaseSettingsPlugin<AutoFlaskSettings>
         else Graphics.DrawText(text, pos, Color.White);
     }
 
-    public override void DrawSettings()
-    {
-        ImGui.SeparatorText("Main Configuration");
-        var enable = Settings.Enable.Value;
-        if (ImGui.Checkbox("Enable AutoFlask", ref enable)) Settings.Enable.Value = enable;
-        HelpMarker("Global master switch for the plugin.");
-        
-        ImGui.SeparatorText("Flask Modules");
-        
-        ImGui.PushStyleColor(ImGuiCol.Text, Color.Red.ToImguiVec4());
-        bool lifeOpen = ImGui.TreeNodeEx("Life Flask Settings##Life", ImGuiTreeNodeFlags.SpanAvailWidth);
-        ImGui.PopStyleColor();
-        if (lifeOpen)
-        {
-            var enLife = Settings.EnableLife.Value;
-            if (ImGui.Checkbox("Enable Auto-Life", ref enLife)) Settings.EnableLife.Value = enLife;
-            HelpMarker("Enable or disable automatic life flask usage.");
-
-            var lifeThr = Settings.LifeThreshold.Value;
-            if (ImGui.SliderInt("Life Threshold %", ref lifeThr, 0, 100)) Settings.LifeThreshold.Value = lifeThr;
-            HelpMarker("Trigger the life flask when health drops below this percentage.");
-
-            var panicLife = Settings.PanicLifeThreshold.Value;
-            if (ImGui.SliderInt("Panic Threshold %", ref panicLife, 0, 100)) Settings.PanicLifeThreshold.Value = panicLife;
-            HelpMarker("Emergency trigger that ignores active buffs and cooldowns.");
-
-            var lifeDelay = Settings.LifeFlaskDelay.Value;
-            if (ImGui.SliderInt("Cooldown (ms)", ref lifeDelay, 0, 5000)) Settings.LifeFlaskDelay.Value = lifeDelay;
-            HelpMarker("Minimum time to wait between flask uses.");
-
-            var minLife = Settings.MinLifeCharges.Value;
-            if (ImGui.SliderInt("Min Charges to Keep", ref minLife, 0, 50)) Settings.MinLifeCharges.Value = minLife;
-            HelpMarker("Won't use the flask if it would leave fewer than this many charges.");
-            
-            ImGui.PushID("LifeKeyPicker");
-            Settings.LifeHotkey.DrawPickerButton("Flask Key: " + Settings.LifeHotkey.Value.Key);
-            HelpMarker("The hotkey used to trigger this flask.");
-            ImGui.PopID();
-            ImGui.TreePop();
-        }
-
-        ImGui.PushStyleColor(ImGuiCol.Text, Color.DeepSkyBlue.ToImguiVec4());
-        bool manaOpen = ImGui.TreeNodeEx("Mana Flask Settings##Mana", ImGuiTreeNodeFlags.SpanAvailWidth);
-        ImGui.PopStyleColor();
-        if (manaOpen)
-        {
-            var enMana = Settings.EnableMana.Value;
-            if (ImGui.Checkbox("Enable Auto-Mana", ref enMana)) Settings.EnableMana.Value = enMana;
-            HelpMarker("Enable or disable automatic mana flask usage.");
-
-            var manaThr = Settings.ManaThreshold.Value;
-            if (ImGui.SliderInt("Mana Threshold %", ref manaThr, 0, 100)) Settings.ManaThreshold.Value = manaThr;
-            HelpMarker("Trigger the mana flask when mana drops below this percentage.");
-
-            var panicMana = Settings.PanicManaThreshold.Value;
-            if (ImGui.SliderInt("Panic Threshold %", ref panicMana, 0, 100)) Settings.PanicManaThreshold.Value = panicMana;
-            HelpMarker("Emergency trigger that ignores active buffs and cooldowns.");
-
-            var manaDelay = Settings.ManaFlaskDelay.Value;
-            if (ImGui.SliderInt("Cooldown (ms)", ref manaDelay, 0, 5000)) Settings.ManaFlaskDelay.Value = manaDelay;
-            HelpMarker("Minimum time to wait between flask uses.");
-
-            var minMana = Settings.MinManaCharges.Value;
-            if (ImGui.SliderInt("Min Charges to Keep", ref minMana, 0, 50)) Settings.MinManaCharges.Value = minMana;
-            HelpMarker("Won't use the flask if it would leave fewer than this many charges.");
-
-            ImGui.PushID("ManaKeyPicker");
-            Settings.ManaHotkey.DrawPickerButton("Flask Key: " + Settings.ManaHotkey.Value.Key);
-            HelpMarker("The hotkey used to trigger this flask.");
-            ImGui.PopID();
-            ImGui.TreePop();
-        }
-
-        ImGui.SeparatorText("Auto-Disconnect");
-        if (ImGui.TreeNode("Disconnect Settings##Disconnect"))
-        {
-            var enLog = Settings.EnableLogout.Value;
-            if (ImGui.Checkbox("Enable Disconnect Logic", ref enLog)) Settings.EnableLogout.Value = enLog;
-            HelpMarker("Main toggle for the auto-disconnect feature.");
-
-            var logThr = Settings.LogoutThreshold.Value;
-            if (ImGui.SliderInt("Health % Threshold", ref logThr, 0, 100)) Settings.LogoutThreshold.Value = logThr;
-            HelpMarker("Disconnects when health reaches this percentage.");
-
-            ImGui.Spacing();
-            if (ImGui.TreeNode("Manual Disconnect Test"))
-            {
-                if (ImGui.Button("CONFIRM: SEVER TCP CONNECTION")) PerformEmergencyLogout();
-                HelpMarker("WARNING: This will instantly kick you to the login screen.");
-                ImGui.TreePop();
-            }
-            ImGui.TreePop();
-        }
-
-        ImGui.SeparatorText("Logic & Humanization");
-        var debug = Settings.ShowDebug.Value;
-        if (ImGui.Checkbox("Show Debug Info", ref debug)) Settings.ShowDebug.Value = debug;
-        HelpMarker("Displays real-time vital percentages, active flask buffs, and blocking status on screen.");
-
-        var jitter = Settings.RandomDelayJitter.Value;
-        if (ImGui.SliderInt("Random Jitter (ms)", ref jitter, 0, 1000)) Settings.RandomDelayJitter.Value = jitter;
-        HelpMarker("Adds a random variation to the cooldown to mimic human behavior.");
-
-        var resMax = Settings.TreatReservationAsMax.Value;
-        if (ImGui.Checkbox("Reservation-Aware %", ref resMax)) Settings.TreatReservationAsMax.Value = resMax;
-        HelpMarker("Calculate percentages based on unreserved vitals instead of raw maximum.");
-
-        var skipInvul = Settings.SkipInvulnerabilityCheck.Value;
-        if (ImGui.Checkbox("Skip Invulnerability Check", ref skipInvul)) Settings.SkipInvulnerabilityCheck.Value = skipInvul;
-        HelpMarker("Use flasks even if game says you are invulnerable (fixes false positives).");
-
-        var disTown = Settings.DisableInTown.Value;
-        if (ImGui.Checkbox("Disable in Town", ref disTown)) Settings.DisableInTown.Value = disTown;
-        HelpMarker("Prevents flask usage while in town zones.");
-
-        var disHide = Settings.DisableInHideout.Value;
-        if (ImGui.Checkbox("Disable in Hideout", ref disHide)) Settings.DisableInHideout.Value = disHide;
-        HelpMarker("Prevents flask usage while in hideouts.");
-
-        ImGui.SeparatorText("Visuals");
-        var flash = Settings.FlashOnUse.Value;
-        if (ImGui.Checkbox("Flash Icon on Use", ref flash)) Settings.FlashOnUse.Value = flash;
-        HelpMarker("Draws a colored overlay on the flask UI when used.");
-
-        var fDur = Settings.FlashDuration.Value;
-        if (ImGui.SliderInt("Flash Duration (ms)", ref fDur, 10, 2000)) Settings.FlashDuration.Value = fDur;
-        HelpMarker("The time it takes for the flash effect to completely fade out.");
-
-        Settings.FlashColor.DrawPicker("Flash Color");
-        HelpMarker("The color of the flash overlay.");
-
-        var showChg = Settings.ShowCharges.Value;
-        if (ImGui.Checkbox("Overlay Charges", ref showChg)) Settings.ShowCharges.Value = showChg;
-        HelpMarker("Draws charge counts (Current/Max) above the flasks on the game screen.");
-    }
-
-    private void HelpMarker(string desc)
-    {
-        ImGui.SameLine();
-        ImGui.TextDisabled("(?)");
-        if (ImGui.IsItemHovered())
-        {
-            ImGui.BeginTooltip();
-            ImGui.PushTextWrapPos(ImGui.GetFontSize() * 35.0f);
-            ImGui.TextUnformatted(desc);
-            ImGui.PopTextWrapPos();
-            ImGui.EndTooltip();
-        }
-    }
+    // Settings UI lives in AutoFlaskSettingsUi.cs (house SquirrelUi shell).
 
     private bool CanUseFlask(int slotIndex, int minChargesToKeep)
     {
